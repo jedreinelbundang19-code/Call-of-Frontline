@@ -88,6 +88,45 @@ const server = http.createServer((req, res) => {
     })).sort((a, b) => b.rank_xp - a.rank_xp).slice(0, 100);
     return jsonRes(res, 200, { ok: true, rows: list });
   }
+  if (req.url === "/api/bans" && req.method === "GET") {
+    if (USE_SUPABASE) {
+      sbFetch("bans?select=ign,uid,ip,reason,by,ts,active,sig")
+        .then((rows) => jsonRes(res, 200, { ok: true, rows: rows || [] }))
+        .catch((e) => jsonRes(res, 500, { ok: false, msg: e.message }));
+      return;
+    }
+    return jsonRes(res, 200, { ok: true, rows: Object.values(accountsDb._bans || {}) });
+  }
+  if (req.url === "/api/bans" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const ign = String(b.ign || "").trim().toUpperCase().slice(0, 32);
+      const sig = String(b.sig || "");
+      if (!ign || !sig) return jsonRes(res, 400, { ok: false, msg: "Missing ign or sig" });
+      const rec = {
+        ign,
+        uid: String(b.uid || ""),
+        ip: String(b.ip || ""),
+        reason: String(b.reason || ""),
+        by: String(b.by || ""),
+        ts: Number(b.ts || Date.now()),
+        active: Boolean(b.active),
+        sig,
+      };
+      if (USE_SUPABASE) {
+        try {
+          await sbFetch("bans?on_conflict=ign", "POST", rec, { Prefer: "resolution=merge-duplicates,return=minimal" });
+          return jsonRes(res, 200, { ok: true });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      accountsDb._bans = accountsDb._bans || {};
+      accountsDb._bans[ign] = rec;
+      saveDb();
+      return jsonRes(res, 200, { ok: true });
+    });
+  }
   if (req.url === "/api/register" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
