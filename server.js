@@ -4,7 +4,7 @@ const crypto = require("crypto");
 const http = require("http");
 const { WebSocketServer } = require("ws");
 
-const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").trim().replace(/\/+$/, "").replace(/\/rest\/v1$/i, "");
 const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
 const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
 
@@ -101,18 +101,19 @@ const server = http.createServer((req, res) => {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
       const ign = String(b.ign || "").trim().toUpperCase().slice(0, 32);
+      const uid = String(b.uid || "");
+      const ip = String(b.ip || "");
+      const reason = String(b.reason || "");
+      const by = String(b.by || "");
+      const ts = Number(b.ts || 0);
+      const active = Boolean(b.active);
       const sig = String(b.sig || "");
-      if (!ign || !sig) return jsonRes(res, 400, { ok: false, msg: "Missing ign or sig" });
-      const rec = {
-        ign,
-        uid: String(b.uid || ""),
-        ip: String(b.ip || ""),
-        reason: String(b.reason || ""),
-        by: String(b.by || ""),
-        ts: Number(b.ts || Date.now()),
-        active: Boolean(b.active),
-        sig,
-      };
+      if (!ign || !sig || !ts) return jsonRes(res, 400, { ok: false, msg: "Missing ban fields" });
+      const expected = crypto.createHash("sha256")
+        .update(`${ign}|${uid}|${ip}|${reason}|${ts}|${active ? 1 : 0}|CoF_BanSig_2026_4471`)
+        .digest("hex");
+      if (sig !== expected) return jsonRes(res, 403, { ok: false, msg: "Invalid ban signature" });
+      const rec = { ign, uid, ip, reason, by, ts, active, sig };
       if (USE_SUPABASE) {
         try {
           await sbFetch("bans?on_conflict=ign", "POST", rec, { Prefer: "resolution=merge-duplicates,return=minimal" });
@@ -190,14 +191,20 @@ const server = http.createServer((req, res) => {
       const now = Date.now();
       if (USE_SUPABASE) {
         try {
-          const rows = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username,pw_hash`);
+          const rows = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username,pw_hash,rank_xp,kills,wins`);
           if (!rows || rows.length === 0) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
           if (pwHash !== rows[0].pw_hash) return jsonRes(res, 403, { ok: false, msg: "Unauthorized" });
+          const prevRxp = Number(rows[0].rank_xp || 0);
+          const prevKills = Number(rows[0].kills || 0);
+          const prevWins = Number(rows[0].wins || 0);
+          const nextRxp = Math.max(0, Math.min(Number(data.rank_xp || 0), prevRxp + 300));
+          const nextKills = Math.max(0, Math.min(Number((data.stats && data.stats.kills) || 0), prevKills + 180));
+          const nextWins = Math.max(0, Math.min(Number((data.stats && data.stats.wins) || 0), prevWins + 15));
           await sbFetch(`players?username=eq.${encodeURIComponent(user)}`, "PATCH", {
             data,
-            rank_xp: Number(data.rank_xp || 0),
-            kills: Number((data.stats && data.stats.kills) || 0),
-            wins: Number((data.stats && data.stats.wins) || 0),
+            rank_xp: nextRxp,
+            kills: nextKills,
+            wins: nextWins,
             updated_at: now,
           }, { Prefer: "return=minimal" });
           return jsonRes(res, 200, { ok: true, updated_at: now });
