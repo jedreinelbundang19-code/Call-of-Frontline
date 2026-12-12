@@ -1,0 +1,380 @@
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const http = require("http");
+const { WebSocketServer } = require("ws");
+
+const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
+const SUPABASE_KEY = process.env.SUPABASE_KEY || "";
+const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
+
+async function sbFetch(relPath, method = "GET", body = null, extraHeaders = {}) {
+  const headers = {
+    apikey: SUPABASE_KEY,
+    Authorization: `Bearer ${SUPABASE_KEY}`,
+    "Content-Type": "application/json",
+    ...extraHeaders,
+  };
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/${relPath}`, {
+    method,
+    headers,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = text; }
+  if (!res.ok) throw new Error(`Supabase ${res.status}: ${text}`);
+  return data;
+}
+
+const DB_FILE = path.join(__dirname, "accounts_db.json");
+let accountsDb = {};
+try {
+  if (fs.existsSync(DB_FILE)) {
+    accountsDb = JSON.parse(fs.readFileSync(DB_FILE, "utf8")) || {};
+  }
+} catch (_) {
+  accountsDb = {};
+}
+function saveDb() {
+  try {
+    fs.writeFileSync(DB_FILE, JSON.stringify(accountsDb, null, 2));
+  } catch (e) {
+    console.error("Failed saving accounts_db.json:", e);
+  }
+}
+function readJsonBody(req, cb) {
+  let body = "";
+  req.on("data", (c) => {
+    body += c;
+    if (body.length > 1e6) req.destroy();
+  });
+  req.on("end", () => {
+    try { cb(null, JSON.parse(body || "{}")); } catch (err) { cb(err); }
+  });
+}
+function jsonRes(res, code, obj) {
+  res.writeHead(code, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+  });
+  res.end(JSON.stringify(obj));
+}
+
+const PORT = process.env.PORT || 8080;
+
+const server = http.createServer((req, res) => {
+  if (req.method === "OPTIONS") {
+    return jsonRes(res, 200, { ok: true });
+  }
+  if (req.url === "/health") {
+    return jsonRes(res, 200, { ok: true, online: wss.clients.size, db: USE_SUPABASE ? "supabase" : "local" });
+  }
+  if (req.url === "/api/leaderboard" && req.method === "GET") {
+    if (USE_SUPABASE) {
+      sbFetch("players?select=username,rank_xp,kills,wins,updated_at&order=rank_xp.desc&limit=100")
+        .then((rows) => jsonRes(res, 200, { ok: true, rows: (rows || []).map((r) => ({ user: r.username, rank_xp: r.rank_xp || 0, kills: r.kills || 0, wins: r.wins || 0, updated_at: r.updated_at || 0 })) }))
+        .catch((e) => jsonRes(res, 500, { ok: false, msg: e.message }));
+      return;
+    }
+    const list = Object.values(accountsDb).map((a) => ({
+      user: a.user,
+      rank_xp: Number((a.data && a.data.rank_xp) || 0),
+      kills: Number((a.data && a.data.stats && a.data.stats.kills) || 0),
+      wins: Number((a.data && a.data.stats && a.data.stats.wins) || 0),
+      updated_at: a.updated_at || 0,
+    })).sort((a, b) => b.rank_xp - a.rank_xp).slice(0, 100);
+    return jsonRes(res, 200, { ok: true, rows: list });
+  }
+  if (req.url === "/api/register" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
+      const pw = String(b.password || "");
+      if (user.length < 3 || pw.length < 4) return jsonRes(res, 400, { ok: false, msg: "Invalid username or password" });
+      const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
+      const data = b.data || {};
+      const now = Date.now();
+      if (USE_SUPABASE) {
+        try {
+          const existing = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username`);
+          if (existing && existing.length > 0) return jsonRes(res, 409, { ok: false, msg: "Username already exists" });
+          await sbFetch("players", "POST", {
+            username: user, pw_hash: pwHash, data,
+            rank_xp: Number(data.rank_xp || 0),
+            kills: Number((data.stats && data.stats.kills) || 0),
+            wins: Number((data.stats && data.stats.wins) || 0),
+            updated_at: now,
+          }, { Prefer: "return=minimal" });
+          return jsonRes(res, 200, { ok: true, user });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      if (accountsDb[user]) return jsonRes(res, 409, { ok: false, msg: "Username already exists" });
+      accountsDb[user] = { user, pw_hash: pwHash, updated_at: now, data };
+      saveDb();
+      return jsonRes(res, 200, { ok: true, user });
+    });
+  }
+  if (req.url === "/api/login" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
+      const pw = String(b.password || "");
+      const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
+      if (USE_SUPABASE) {
+        try {
+          const rows = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username,pw_hash,data,updated_at`);
+          if (!rows || rows.length === 0) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
+          if (pwHash !== rows[0].pw_hash) return jsonRes(res, 403, { ok: false, msg: "Incorrect password" });
+          return jsonRes(res, 200, { ok: true, user, data: rows[0].data || {}, updated_at: rows[0].updated_at || 0 });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      const rec = accountsDb[user];
+      if (!rec) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
+      if (pwHash !== rec.pw_hash) return jsonRes(res, 403, { ok: false, msg: "Incorrect password" });
+      return jsonRes(res, 200, { ok: true, user, data: rec.data || {}, updated_at: rec.updated_at });
+    });
+  }
+  if (req.url === "/api/save" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
+      const pw = String(b.password || "");
+      const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
+      const data = b.data || {};
+      const now = Date.now();
+      if (USE_SUPABASE) {
+        try {
+          const rows = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username,pw_hash`);
+          if (!rows || rows.length === 0) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
+          if (pwHash !== rows[0].pw_hash) return jsonRes(res, 403, { ok: false, msg: "Unauthorized" });
+          await sbFetch(`players?username=eq.${encodeURIComponent(user)}`, "PATCH", {
+            data,
+            rank_xp: Number(data.rank_xp || 0),
+            kills: Number((data.stats && data.stats.kills) || 0),
+            wins: Number((data.stats && data.stats.wins) || 0),
+            updated_at: now,
+          }, { Prefer: "return=minimal" });
+          return jsonRes(res, 200, { ok: true, updated_at: now });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      const rec = accountsDb[user];
+      if (!rec) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
+      if (pwHash !== rec.pw_hash) return jsonRes(res, 403, { ok: false, msg: "Unauthorized" });
+      rec.data = data;
+      rec.updated_at = now;
+      saveDb();
+      return jsonRes(res, 200, { ok: true, updated_at: rec.updated_at });
+    });
+  }
+  res.writeHead(200, { "Content-Type": "text/plain" });
+  res.end(`Call of Frontline Online Server — ${wss.clients.size} online\n`);
+});
+
+const wss = new WebSocketServer({ server });
+
+// Map<WebSocket, { id, room, peerId, info, queueMap }>
+const clients = new Map();
+// Map<string, { code, map, hostWs, players: Map<peerId, ws> }>
+const rooms = new Map();
+let queue = []; // array of { ws, map }
+let nextClientId = 1;
+
+function send(ws, obj) {
+  if (ws && ws.readyState === 1) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+function broadcastCount() {
+  const n = wss.clients.size;
+  for (const ws of wss.clients) {
+    send(ws, { t: "count", n });
+  }
+}
+
+function genCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return rooms.has(code) ? genCode() : code;
+}
+
+function getRoomPeersPayload(room) {
+  const peers = {};
+  for (const [pid, pws] of room.players.entries()) {
+    const meta = clients.get(pws);
+    if (meta) peers[String(pid)] = meta.info;
+  }
+  return peers;
+}
+
+function leaveRoomOrQueue(ws) {
+  queue = queue.filter((q) => q.ws !== ws);
+  const meta = clients.get(ws);
+  if (!meta || !meta.room) return;
+  const room = rooms.get(meta.room);
+  if (room) {
+    room.players.delete(meta.peerId);
+    if (room.players.size === 0 || room.hostWs === ws) {
+      for (const [, pws] of room.players.entries()) {
+        const pm = clients.get(pws);
+        if (pm) {
+          pm.room = null;
+          pm.peerId = 0;
+        }
+        send(pws, { t: "room_closed", reason: "Opponent disconnected." });
+      }
+      rooms.delete(room.code);
+    } else {
+      const peers = getRoomPeersPayload(room);
+      for (const [, pws] of room.players.entries()) {
+        send(pws, { t: "room_sync", code: room.code, map: room.map, peers });
+      }
+    }
+  }
+  meta.room = null;
+  meta.peerId = 0;
+}
+
+function tryMatchQueue() {
+  while (queue.length >= 2) {
+    const a = queue.shift();
+    const b = queue.shift();
+    if (!clients.has(a.ws) || !clients.has(b.ws)) continue;
+    const code = genCode();
+    const chosenMap = a.map;
+    const room = { code, map: chosenMap, hostWs: a.ws, players: new Map([[1, a.ws], [2, b.ws]]) };
+    rooms.set(code, room);
+    const ma = clients.get(a.ws);
+    const mb = clients.get(b.ws);
+    ma.room = code;
+    ma.peerId = 1;
+    mb.room = code;
+    mb.peerId = 2;
+    const peers = getRoomPeersPayload(room);
+    send(a.ws, { t: "match_found", code, map: chosenMap, peer_id: 1, peers });
+    send(b.ws, { t: "match_found", code, map: chosenMap, peer_id: 2, peers });
+  }
+}
+
+wss.on("connection", (ws) => {
+  clients.set(ws, { id: nextClientId++, room: null, peerId: 0, info: { name: "OPERATOR", primary: 0, skin: 0, camo: 0, melee: 2, kills: 0 } });
+  broadcastCount();
+
+  ws.on("message", (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    const meta = clients.get(ws);
+    if (!meta) return;
+
+    switch (msg.t) {
+      case "ping":
+        send(ws, { t: "pong", n: wss.clients.size });
+        break;
+
+      case "quick_match": {
+        leaveRoomOrQueue(ws);
+        if (msg.info) meta.info = msg.info;
+        queue.push({ ws, map: Number(msg.map) || 0 });
+        send(ws, { t: "queued", n: wss.clients.size });
+        tryMatchQueue();
+        break;
+      }
+
+      case "cancel_queue":
+        leaveRoomOrQueue(ws);
+        send(ws, { t: "cancelled" });
+        break;
+
+      case "create_room": {
+        leaveRoomOrQueue(ws);
+        if (msg.info) meta.info = msg.info;
+        const code = genCode();
+        const mapId = Number(msg.map) || 0;
+        const room = { code, map: mapId, hostWs: ws, players: new Map([[1, ws]]) };
+        rooms.set(code, room);
+        meta.room = code;
+        meta.peerId = 1;
+        send(ws, { t: "room_created", code, map: mapId, peer_id: 1, peers: getRoomPeersPayload(room) });
+        break;
+      }
+
+      case "join_room": {
+        leaveRoomOrQueue(ws);
+        if (msg.info) meta.info = msg.info;
+        const code = String(msg.code || "").trim().toUpperCase();
+        const room = rooms.get(code);
+        if (!room) {
+          send(ws, { t: "err", msg: `Room ${code} not found.` });
+          return;
+        }
+        if (room.players.size >= 2) {
+          send(ws, { t: "err", msg: `Room ${code} is full.` });
+          return;
+        }
+        const pid = 2;
+        room.players.set(pid, ws);
+        meta.room = code;
+        meta.peerId = pid;
+        const peers = getRoomPeersPayload(room);
+        send(ws, { t: "room_joined", code, map: room.map, peer_id: pid, peers });
+        send(room.hostWs, { t: "room_sync", code, map: room.map, peers });
+        break;
+      }
+
+      case "start_match": {
+        if (!meta.room) return;
+        const room = rooms.get(meta.room);
+        if (!room || room.hostWs !== ws) return;
+        const payload = { t: "start_match", map: room.map, kills: Number(msg.kills) || 20, time: Number(msg.time) || 300 };
+        for (const [, pws] of room.players.entries()) send(pws, payload);
+        break;
+      }
+
+      case "relay": {
+        if (!meta.room) return;
+        const room = rooms.get(meta.room);
+        if (!room) return;
+        const out = { ...msg, sid: meta.peerId };
+        if (msg.to !== undefined && msg.to !== null) {
+          const target = room.players.get(Number(msg.to));
+          if (target) send(target, out);
+        } else {
+          for (const [pid, pws] of room.players.entries()) {
+            if (pid !== meta.peerId) send(pws, out);
+          }
+        }
+        break;
+      }
+
+      case "global_chat": {
+        const out = { t: "global_chat", sender: msg.sender, is_dev: !!msg.is_dev, text: String(msg.text || "").slice(0, 140) };
+        for (const clientWs of wss.clients) send(clientWs, out);
+        break;
+      }
+    }
+  });
+
+  ws.on("close", () => {
+    leaveRoomOrQueue(ws);
+    clients.delete(ws);
+    broadcastCount();
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`COF Online Server listening on port ${PORT}`);
+});
