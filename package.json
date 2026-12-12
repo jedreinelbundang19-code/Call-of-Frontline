@@ -1,0 +1,12 @@
+{
+  "name": "cof-online-server",
+  "version": "1.0.0",
+  "description": "Call of Frontline Online 1v1 Matchmaking, Relay & Live Player Counter",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
