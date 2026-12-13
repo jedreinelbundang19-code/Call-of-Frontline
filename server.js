@@ -65,25 +65,30 @@ function jsonRes(res, code, obj) {
 
 const DEV_PIN_SALT = process.env.DEV_PIN_SALT || "CoF_DevPin_S4lt_2026";
 const DEV_PIN_HASH = process.env.DEV_PIN_HASH || "2909c1658ce3dd133e9242b0f1ee11b522ace743b6e335197bcc771e23ddc9bf";
+const ADMIN_PIN_SALT = process.env.ADMIN_PIN_SALT || "CoF_AdmPin_S4lt_2026";
+const ADMIN_PIN_HASH = process.env.ADMIN_PIN_HASH || "063125ca31e4510650e8a7b18e873de92de33f15e7e979ae92cd0bca4cd71ddc";
 const BAN_SIG_SALT = process.env.BAN_SIG_SALT || "CoF_BanSig_2026_4471";
 const DEV_TOKEN_SECRET = process.env.DEV_TOKEN_SECRET || crypto.createHash("sha256").update(DEV_PIN_HASH + "|" + BAN_SIG_SALT).digest("hex");
 
-function makeDevToken() {
+function makeDevToken(role = "dev") {
   const issued = Date.now();
-  const sig = crypto.createHmac("sha256", DEV_TOKEN_SECRET).update(String(issued)).digest("hex");
-  return `${issued}.${sig}`;
+  const cleanRole = role === "admin" ? "admin" : "dev";
+  const sig = crypto.createHmac("sha256", DEV_TOKEN_SECRET).update(`${issued}.${cleanRole}`).digest("hex");
+  return `${issued}.${cleanRole}.${sig}`;
 }
 
-function verifyDevToken(tok) {
+function verifyDevToken(tok, requiredRole = "") {
   const parts = String(tok || "").split(".");
-  if (parts.length !== 2) return false;
-  const issued = Number(parts[0]);
+  if (parts.length !== 3) return false;
+  const [tsStr, role, sig] = parts;
+  const issued = Number(tsStr);
   if (!Number.isFinite(issued) || issued <= 0) return false;
   if (Date.now() - issued > 1000 * 60 * 60 * 24 * 30) return false;
-  const expected = crypto.createHmac("sha256", DEV_TOKEN_SECRET).update(parts[0]).digest("hex");
-  return parts[1] === expected;
+  if (role !== "dev" && role !== "admin") return false;
+  if (requiredRole && role !== requiredRole) return false;
+  const expected = crypto.createHmac("sha256", DEV_TOKEN_SECRET).update(`${tsStr}.${role}`).digest("hex");
+  return sig === expected;
 }
-
 
 async function checkBetaAccess(rawKey, rawHwid) {
   const key = String(rawKey || "").trim().toUpperCase().slice(0, 40);
@@ -184,7 +189,7 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/beta/create" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      if (!verifyDevToken(b.dev_token)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      if (!verifyDevToken(b.dev_token, "dev")) return jsonRes(res, 403, { ok: false, msg: "Owner [DEV] access required." });
       const count = Math.max(1, Math.min(20, Number(b.count || 1)));
       const note = String(b.note || "").trim().slice(0, 48);
       const now = Date.now();
@@ -211,7 +216,7 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/beta/list" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      if (!verifyDevToken(b.dev_token)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      if (!verifyDevToken(b.dev_token, "dev")) return jsonRes(res, 403, { ok: false, msg: "Owner [DEV] access required." });
       if (USE_SUPABASE) {
         try {
           const rows = await sbFetch("beta_keys?select=key_code,hwid,ign,active,note,created_at,activated_at,last_seen_at&order=created_at.desc&limit=100");
@@ -227,7 +232,7 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/beta/action" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      if (!verifyDevToken(b.dev_token)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      if (!verifyDevToken(b.dev_token, "dev")) return jsonRes(res, 403, { ok: false, msg: "Owner [DEV] access required." });
       const key = String(b.key || "").trim().toUpperCase();
       const action = String(b.action || "");
       if (!key) return jsonRes(res, 400, { ok: false, msg: "Missing key" });
@@ -252,9 +257,15 @@ const server = http.createServer((req, res) => {
     return readJsonBody(req, (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
       const pin = String(b.pin || "").trim();
-      const h = crypto.createHash("sha256").update(pin + DEV_PIN_SALT).digest("hex");
-      if (h !== DEV_PIN_HASH) return jsonRes(res, 403, { ok: false, msg: "Invalid DEV code." });
-      return jsonRes(res, 200, { ok: true, token: makeDevToken() });
+      const hDev = crypto.createHash("sha256").update(pin + DEV_PIN_SALT).digest("hex");
+      if (hDev === DEV_PIN_HASH) {
+        return jsonRes(res, 200, { ok: true, role: "dev", token: makeDevToken("dev") });
+      }
+      const hAdm = crypto.createHash("sha256").update(pin + ADMIN_PIN_SALT).digest("hex");
+      if (hAdm === ADMIN_PIN_HASH) {
+        return jsonRes(res, 200, { ok: true, role: "admin", token: makeDevToken("admin") });
+      }
+      return jsonRes(res, 403, { ok: false, msg: "Invalid DEV / Admin code." });
     });
   }
   if (req.url === "/api/bans" && req.method === "GET") {
