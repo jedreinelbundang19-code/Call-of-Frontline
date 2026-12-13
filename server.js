@@ -84,6 +84,31 @@ function verifyDevToken(tok) {
   return parts[1] === expected;
 }
 
+
+async function checkBetaAccess(rawKey, rawHwid) {
+  const key = String(rawKey || "").trim().toUpperCase().slice(0, 40);
+  const hwid = String(rawHwid || "").trim().slice(0, 64);
+  if (!key || !hwid) return { ok: false, msg: "Beta key required." };
+  if (USE_SUPABASE) {
+    try {
+      const rows = await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}&select=key_code,hwid,active`);
+      if (!rows || rows.length === 0) return { ok: false, msg: "Invalid beta key." };
+      const row = rows[0];
+      if (!row.active) return { ok: false, msg: "Beta key revoked." };
+      const curHwid = String(row.hwid || "").trim();
+      if (!curHwid || curHwid !== hwid) return { ok: false, msg: "Beta key not locked to this device." };
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, msg: "Beta verification failed." };
+    }
+  }
+  const row = (accountsDb._beta_keys || {})[key];
+  if (!row || !row.active || !row.hwid || row.hwid !== hwid) {
+    return { ok: false, msg: "Invalid or device-mismatched beta key." };
+  }
+  return { ok: true };
+}
+
 const PORT = process.env.PORT || 8080;
 
 const server = http.createServer((req, res) => {
@@ -275,6 +300,8 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/register" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const bk = await checkBetaAccess(b.beta_key, b.hwid);
+      if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
       if (user.length < 3 || pw.length < 4) return jsonRes(res, 400, { ok: false, msg: "Invalid username or password" });
@@ -306,6 +333,8 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/login" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const bk = await checkBetaAccess(b.beta_key, b.hwid);
+      if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
       const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
@@ -328,6 +357,8 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/save" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const bk = await checkBetaAccess(b.beta_key, b.hwid);
+      if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
       const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
@@ -442,4 +473,139 @@ function tryMatchQueue() {
     if (!clients.has(a.ws) || !clients.has(b.ws)) continue;
     const code = genCode();
     const chosenMap = a.map;
-    const room = { code, map: chosen
+    const room = { code, map: chosenMap, hostWs: a.ws, players: new Map([[1, a.ws], [2, b.ws]]) };
+    rooms.set(code, room);
+    const ma = clients.get(a.ws);
+    const mb = clients.get(b.ws);
+    ma.room = code;
+    ma.peerId = 1;
+    mb.room = code;
+    mb.peerId = 2;
+    const peers = getRoomPeersPayload(room);
+    send(a.ws, { t: "match_found", code, map: chosenMap, peer_id: 1, peers });
+    send(b.ws, { t: "match_found", code, map: chosenMap, peer_id: 2, peers });
+  }
+}
+
+wss.on("connection", (ws) => {
+  clients.set(ws, { id: nextClientId++, room: null, peerId: 0, info: { name: "OPERATOR", primary: 0, skin: 0, camo: 0, melee: 2, kills: 0 } });
+  broadcastCount();
+
+  ws.on("message", async (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw.toString());
+    } catch {
+      return;
+    }
+    const meta = clients.get(ws);
+    if (!meta) return;
+    if (msg.t === "quick_match" || msg.t === "create_room" || msg.t === "join_room") {
+      if (!meta.betaOk) {
+        const bk = await checkBetaAccess(msg.beta_key, msg.hwid);
+        if (!bk.ok) {
+          send(ws, { t: "err", msg: bk.msg });
+          return;
+        }
+        meta.betaOk = true;
+      }
+    }
+
+    switch (msg.t) {
+      case "ping":
+        send(ws, { t: "pong", n: wss.clients.size, ts: msg.ts || 0 });
+        break;
+
+      case "quick_match": {
+        leaveRoomOrQueue(ws);
+        if (msg.info) meta.info = msg.info;
+        queue.push({ ws, map: Number(msg.map) || 0 });
+        send(ws, { t: "queued", n: wss.clients.size });
+        tryMatchQueue();
+        break;
+      }
+
+      case "cancel_queue":
+        leaveRoomOrQueue(ws);
+        send(ws, { t: "cancelled" });
+        break;
+
+      case "create_room": {
+        leaveRoomOrQueue(ws);
+        if (msg.info) meta.info = msg.info;
+        const code = genCode();
+        const mapId = Number(msg.map) || 0;
+        const room = { code, map: mapId, hostWs: ws, players: new Map([[1, ws]]) };
+        rooms.set(code, room);
+        meta.room = code;
+        meta.peerId = 1;
+        send(ws, { t: "room_created", code, map: mapId, peer_id: 1, peers: getRoomPeersPayload(room) });
+        break;
+      }
+
+      case "join_room": {
+        leaveRoomOrQueue(ws);
+        if (msg.info) meta.info = msg.info;
+        const code = String(msg.code || "").trim().toUpperCase();
+        const room = rooms.get(code);
+        if (!room) {
+          send(ws, { t: "err", msg: `Room ${code} not found.` });
+          return;
+        }
+        if (room.players.size >= 2) {
+          send(ws, { t: "err", msg: `Room ${code} is full.` });
+          return;
+        }
+        const pid = 2;
+        room.players.set(pid, ws);
+        meta.room = code;
+        meta.peerId = pid;
+        const peers = getRoomPeersPayload(room);
+        send(ws, { t: "room_joined", code, map: room.map, peer_id: pid, peers });
+        send(room.hostWs, { t: "room_sync", code, map: room.map, peers });
+        break;
+      }
+
+      case "start_match": {
+        if (!meta.room) return;
+        const room = rooms.get(meta.room);
+        if (!room || room.hostWs !== ws) return;
+        const payload = { t: "start_match", map: room.map, kills: Number(msg.kills) || 20, time: Number(msg.time) || 300 };
+        for (const [, pws] of room.players.entries()) send(pws, payload);
+        break;
+      }
+
+      case "relay": {
+        if (!meta.room) return;
+        const room = rooms.get(meta.room);
+        if (!room) return;
+        const out = { ...msg, sid: meta.peerId };
+        if (msg.to !== undefined && msg.to !== null) {
+          const target = room.players.get(Number(msg.to));
+          if (target) send(target, out);
+        } else {
+          for (const [pid, pws] of room.players.entries()) {
+            if (pid !== meta.peerId) send(pws, out);
+          }
+        }
+        break;
+      }
+
+      case "global_chat": {
+        const out = { t: "global_chat", sender: msg.sender, is_dev: !!msg.is_dev, text: String(msg.text || "").slice(0, 140) };
+        for (const clientWs of wss.clients) send(clientWs, out);
+        break;
+      }
+    }
+  });
+
+  ws.on("close", () => {
+    leaveRoomOrQueue(ws);
+    clients.delete(ws);
+    broadcastCount();
+  });
+});
+
+server.listen(PORT, () => {
+  console.log(`COF Online Server listening on port ${PORT}`);
+});
