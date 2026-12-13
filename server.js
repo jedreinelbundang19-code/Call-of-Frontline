@@ -328,7 +328,7 @@ wss.on("connection", (ws) => {
 
     switch (msg.t) {
       case "ping":
-        send(ws, { t: "pong", n: wss.clients.size });
+        send(ws, { t: "pong", n: wss.clients.size, ts: msg.ts || 0 });
         break;
 
       case "quick_match": {
