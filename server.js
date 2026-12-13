@@ -63,6 +63,27 @@ function jsonRes(res, code, obj) {
   res.end(JSON.stringify(obj));
 }
 
+const DEV_PIN_SALT = process.env.DEV_PIN_SALT || "CoF_DevPin_S4lt_2026";
+const DEV_PIN_HASH = process.env.DEV_PIN_HASH || "2909c1658ce3dd133e9242b0f1ee11b522ace743b6e335197bcc771e23ddc9bf";
+const BAN_SIG_SALT = process.env.BAN_SIG_SALT || "CoF_BanSig_2026_4471";
+const DEV_TOKEN_SECRET = process.env.DEV_TOKEN_SECRET || crypto.createHash("sha256").update(DEV_PIN_HASH + "|" + BAN_SIG_SALT).digest("hex");
+
+function makeDevToken() {
+  const issued = Date.now();
+  const sig = crypto.createHmac("sha256", DEV_TOKEN_SECRET).update(String(issued)).digest("hex");
+  return `${issued}.${sig}`;
+}
+
+function verifyDevToken(tok) {
+  const parts = String(tok || "").split(".");
+  if (parts.length !== 2) return false;
+  const issued = Number(parts[0]);
+  if (!Number.isFinite(issued) || issued <= 0) return false;
+  if (Date.now() - issued > 1000 * 60 * 60 * 24 * 30) return false;
+  const expected = crypto.createHmac("sha256", DEV_TOKEN_SECRET).update(parts[0]).digest("hex");
+  return parts[1] === expected;
+}
+
 const PORT = process.env.PORT || 8080;
 
 const server = http.createServer((req, res) => {
@@ -88,6 +109,15 @@ const server = http.createServer((req, res) => {
     })).sort((a, b) => b.rank_xp - a.rank_xp).slice(0, 100);
     return jsonRes(res, 200, { ok: true, rows: list });
   }
+  if (req.url === "/api/dev-auth" && req.method === "POST") {
+    return readJsonBody(req, (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const pin = String(b.pin || "").trim();
+      const h = crypto.createHash("sha256").update(pin + DEV_PIN_SALT).digest("hex");
+      if (h !== DEV_PIN_HASH) return jsonRes(res, 403, { ok: false, msg: "Invalid DEV code." });
+      return jsonRes(res, 200, { ok: true, token: makeDevToken() });
+    });
+  }
   if (req.url === "/api/bans" && req.method === "GET") {
     if (USE_SUPABASE) {
       sbFetch("bans?select=ign,uid,ip,reason,by,ts,active,sig")
@@ -105,19 +135,19 @@ const server = http.createServer((req, res) => {
       const ip = String(b.ip || "");
       const reason = String(b.reason || "");
       const by = String(b.by || "");
-      const ts = Number(b.ts || 0);
+      const ts = Number(b.ts || Date.now());
       const active = Boolean(b.active);
-      const sig = String(b.sig || "");
-      if (!ign || !sig || !ts) return jsonRes(res, 400, { ok: false, msg: "Missing ban fields" });
-      const expected = crypto.createHash("sha256")
-        .update(`${ign}|${uid}|${ip}|${reason}|${ts}|${active ? 1 : 0}|CoF_BanSig_2026_4471`)
+      const devToken = String(b.dev_token || "");
+      if (!ign || !ts) return jsonRes(res, 400, { ok: false, msg: "Missing ban fields" });
+      if (!verifyDevToken(devToken)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      const sig = crypto.createHash("sha256")
+        .update(`${ign}|${uid}|${ip}|${reason}|${ts}|${active ? 1 : 0}|${BAN_SIG_SALT}`)
         .digest("hex");
-      if (sig !== expected) return jsonRes(res, 403, { ok: false, msg: "Invalid ban signature" });
       const rec = { ign, uid, ip, reason, by, ts, active, sig };
       if (USE_SUPABASE) {
         try {
           await sbFetch("bans?on_conflict=ign", "POST", rec, { Prefer: "resolution=merge-duplicates,return=minimal" });
-          return jsonRes(res, 200, { ok: true });
+          return jsonRes(res, 200, { ok: true, rec });
         } catch (e) {
           return jsonRes(res, 500, { ok: false, msg: e.message });
         }
@@ -125,7 +155,7 @@ const server = http.createServer((req, res) => {
       accountsDb._bans = accountsDb._bans || {};
       accountsDb._bans[ign] = rec;
       saveDb();
-      return jsonRes(res, 200, { ok: true });
+      return jsonRes(res, 200, { ok: true, rec });
     });
   }
   if (req.url === "/api/register" && req.method === "POST") {
