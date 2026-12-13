@@ -109,6 +109,120 @@ const server = http.createServer((req, res) => {
     })).sort((a, b) => b.rank_xp - a.rank_xp).slice(0, 100);
     return jsonRes(res, 200, { ok: true, rows: list });
   }
+  if (req.url === "/api/beta/verify" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      const key = String(b.key || "").trim().toUpperCase().slice(0, 40);
+      const hwid = String(b.hwid || "").trim().slice(0, 64);
+      const ign = String(b.ign || "").trim().toUpperCase().slice(0, 32);
+      if (!key) return jsonRes(res, 400, { ok: false, msg: "Enter a beta key." });
+      if (!hwid) return jsonRes(res, 400, { ok: false, msg: "Missing device ID." });
+      const now = Date.now();
+      if (USE_SUPABASE) {
+        try {
+          const rows = await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}&select=key_code,hwid,ign,active,note,activated_at`);
+          if (!rows || rows.length === 0) return jsonRes(res, 403, { ok: false, msg: "Invalid beta key." });
+          const row = rows[0];
+          if (!row.active) return jsonRes(res, 403, { ok: false, msg: "This beta key has been revoked." });
+          const curHwid = String(row.hwid || "").trim();
+          if (curHwid && curHwid !== hwid) {
+            return jsonRes(res, 403, { ok: false, msg: "This beta key is already locked to another device." });
+          }
+          const patch = {
+            hwid,
+            ign: ign || row.ign || "",
+            last_seen_at: now,
+            activated_at: row.activated_at || now,
+          };
+          await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}`, "PATCH", patch, { Prefer: "return=minimal" });
+          return jsonRes(res, 200, { ok: true, msg: curHwid ? "Beta access verified." : "Beta key activated & locked to this device!" });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      accountsDb._beta_keys = accountsDb._beta_keys || {};
+      const row = accountsDb._beta_keys[key];
+      if (!row) return jsonRes(res, 403, { ok: false, msg: "Invalid beta key." });
+      if (!row.active) return jsonRes(res, 403, { ok: false, msg: "This beta key has been revoked." });
+      if (row.hwid && row.hwid !== hwid) {
+        return jsonRes(res, 403, { ok: false, msg: "This beta key is already locked to another device." });
+      }
+      const wasOpen = !row.hwid;
+      row.hwid = hwid;
+      row.ign = ign || row.ign || "";
+      row.last_seen_at = now;
+      if (!row.activated_at) row.activated_at = now;
+      saveDb();
+      return jsonRes(res, 200, { ok: true, msg: wasOpen ? "Beta key activated & locked to this device!" : "Beta access verified." });
+    });
+  }
+  if (req.url === "/api/beta/create" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      if (!verifyDevToken(b.dev_token)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      const count = Math.max(1, Math.min(20, Number(b.count || 1)));
+      const note = String(b.note || "").trim().slice(0, 48);
+      const now = Date.now();
+      const created = [];
+      for (let i = 0; i < count; i++) {
+        const r = crypto.randomBytes(4).toString("hex").toUpperCase();
+        const code = `COF-BETA-${r.slice(0, 4)}-${r.slice(4, 8)}`;
+        created.push({ key_code: code, hwid: "", ign: "", active: true, note, created_at: now, activated_at: 0, last_seen_at: 0 });
+      }
+      if (USE_SUPABASE) {
+        try {
+          await sbFetch("beta_keys", "POST", created, { Prefer: "return=minimal" });
+          return jsonRes(res, 200, { ok: true, keys: created.map((k) => k.key_code) });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      accountsDb._beta_keys = accountsDb._beta_keys || {};
+      for (const rec of created) accountsDb._beta_keys[rec.key_code] = rec;
+      saveDb();
+      return jsonRes(res, 200, { ok: true, keys: created.map((k) => k.key_code) });
+    });
+  }
+  if (req.url === "/api/beta/list" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      if (!verifyDevToken(b.dev_token)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      if (USE_SUPABASE) {
+        try {
+          const rows = await sbFetch("beta_keys?select=key_code,hwid,ign,active,note,created_at,activated_at,last_seen_at&order=created_at.desc&limit=100");
+          return jsonRes(res, 200, { ok: true, rows: rows || [] });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      const rows = Object.values(accountsDb._beta_keys || {}).sort((a, b2) => (b2.created_at || 0) - (a.created_at || 0));
+      return jsonRes(res, 200, { ok: true, rows });
+    });
+  }
+  if (req.url === "/api/beta/action" && req.method === "POST") {
+    return readJsonBody(req, async (err, b) => {
+      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
+      if (!verifyDevToken(b.dev_token)) return jsonRes(res, 403, { ok: false, msg: "Unauthorized DEV token" });
+      const key = String(b.key || "").trim().toUpperCase();
+      const action = String(b.action || "");
+      if (!key) return jsonRes(res, 400, { ok: false, msg: "Missing key" });
+      const patch = action === "revoke" ? { active: false } : (action === "enable" ? { active: true } : (action === "unbind" ? { hwid: "", ign: "", activated_at: 0 } : null));
+      if (!patch) return jsonRes(res, 400, { ok: false, msg: "Invalid action" });
+      if (USE_SUPABASE) {
+        try {
+          await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}`, "PATCH", patch, { Prefer: "return=minimal" });
+          return jsonRes(res, 200, { ok: true });
+        } catch (e) {
+          return jsonRes(res, 500, { ok: false, msg: e.message });
+        }
+      }
+      if (accountsDb._beta_keys && accountsDb._beta_keys[key]) {
+        Object.assign(accountsDb._beta_keys[key], patch);
+        saveDb();
+      }
+      return jsonRes(res, 200, { ok: true });
+    });
+  }
   if (req.url === "/api/dev-auth" && req.method === "POST") {
     return readJsonBody(req, (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
@@ -328,129 +442,4 @@ function tryMatchQueue() {
     if (!clients.has(a.ws) || !clients.has(b.ws)) continue;
     const code = genCode();
     const chosenMap = a.map;
-    const room = { code, map: chosenMap, hostWs: a.ws, players: new Map([[1, a.ws], [2, b.ws]]) };
-    rooms.set(code, room);
-    const ma = clients.get(a.ws);
-    const mb = clients.get(b.ws);
-    ma.room = code;
-    ma.peerId = 1;
-    mb.room = code;
-    mb.peerId = 2;
-    const peers = getRoomPeersPayload(room);
-    send(a.ws, { t: "match_found", code, map: chosenMap, peer_id: 1, peers });
-    send(b.ws, { t: "match_found", code, map: chosenMap, peer_id: 2, peers });
-  }
-}
-
-wss.on("connection", (ws) => {
-  clients.set(ws, { id: nextClientId++, room: null, peerId: 0, info: { name: "OPERATOR", primary: 0, skin: 0, camo: 0, melee: 2, kills: 0 } });
-  broadcastCount();
-
-  ws.on("message", (raw) => {
-    let msg;
-    try {
-      msg = JSON.parse(raw.toString());
-    } catch {
-      return;
-    }
-    const meta = clients.get(ws);
-    if (!meta) return;
-
-    switch (msg.t) {
-      case "ping":
-        send(ws, { t: "pong", n: wss.clients.size, ts: msg.ts || 0 });
-        break;
-
-      case "quick_match": {
-        leaveRoomOrQueue(ws);
-        if (msg.info) meta.info = msg.info;
-        queue.push({ ws, map: Number(msg.map) || 0 });
-        send(ws, { t: "queued", n: wss.clients.size });
-        tryMatchQueue();
-        break;
-      }
-
-      case "cancel_queue":
-        leaveRoomOrQueue(ws);
-        send(ws, { t: "cancelled" });
-        break;
-
-      case "create_room": {
-        leaveRoomOrQueue(ws);
-        if (msg.info) meta.info = msg.info;
-        const code = genCode();
-        const mapId = Number(msg.map) || 0;
-        const room = { code, map: mapId, hostWs: ws, players: new Map([[1, ws]]) };
-        rooms.set(code, room);
-        meta.room = code;
-        meta.peerId = 1;
-        send(ws, { t: "room_created", code, map: mapId, peer_id: 1, peers: getRoomPeersPayload(room) });
-        break;
-      }
-
-      case "join_room": {
-        leaveRoomOrQueue(ws);
-        if (msg.info) meta.info = msg.info;
-        const code = String(msg.code || "").trim().toUpperCase();
-        const room = rooms.get(code);
-        if (!room) {
-          send(ws, { t: "err", msg: `Room ${code} not found.` });
-          return;
-        }
-        if (room.players.size >= 2) {
-          send(ws, { t: "err", msg: `Room ${code} is full.` });
-          return;
-        }
-        const pid = 2;
-        room.players.set(pid, ws);
-        meta.room = code;
-        meta.peerId = pid;
-        const peers = getRoomPeersPayload(room);
-        send(ws, { t: "room_joined", code, map: room.map, peer_id: pid, peers });
-        send(room.hostWs, { t: "room_sync", code, map: room.map, peers });
-        break;
-      }
-
-      case "start_match": {
-        if (!meta.room) return;
-        const room = rooms.get(meta.room);
-        if (!room || room.hostWs !== ws) return;
-        const payload = { t: "start_match", map: room.map, kills: Number(msg.kills) || 20, time: Number(msg.time) || 300 };
-        for (const [, pws] of room.players.entries()) send(pws, payload);
-        break;
-      }
-
-      case "relay": {
-        if (!meta.room) return;
-        const room = rooms.get(meta.room);
-        if (!room) return;
-        const out = { ...msg, sid: meta.peerId };
-        if (msg.to !== undefined && msg.to !== null) {
-          const target = room.players.get(Number(msg.to));
-          if (target) send(target, out);
-        } else {
-          for (const [pid, pws] of room.players.entries()) {
-            if (pid !== meta.peerId) send(pws, out);
-          }
-        }
-        break;
-      }
-
-      case "global_chat": {
-        const out = { t: "global_chat", sender: msg.sender, is_dev: !!msg.is_dev, text: String(msg.text || "").slice(0, 140) };
-        for (const clientWs of wss.clients) send(clientWs, out);
-        break;
-      }
-    }
-  });
-
-  ws.on("close", () => {
-    leaveRoomOrQueue(ws);
-    clients.delete(ws);
-    broadcastCount();
-  });
-});
-
-server.listen(PORT, () => {
-  console.log(`COF Online Server listening on port ${PORT}`);
-});
+    const room = { code, map: chosen
