@@ -444,9 +444,28 @@ function getRoomPeersPayload(room) {
   const peers = {};
   for (const [pid, pws] of room.players.entries()) {
     const meta = clients.get(pws);
-    if (meta) peers[String(pid)] = meta.info;
+    if (meta) peers[String(pid)] = { ...meta.info, role: "player" };
+  }
+  if (room.spectators) {
+    for (const [pid, sws] of room.spectators.entries()) {
+      const meta = clients.get(sws);
+      if (meta) peers[String(pid)] = { ...meta.info, role: "spectator" };
+    }
   }
   return peers;
+}
+
+function broadcastRoomSync(room, skipWs = null) {
+  const peers = getRoomPeersPayload(room);
+  const msg = { t: "room_sync", code: room.code, map: room.map, allow_spectator: !!room.allowSpectator, peers };
+  for (const [, pws] of room.players.entries()) {
+    if (pws !== skipWs) send(pws, msg);
+  }
+  if (room.spectators) {
+    for (const [, sws] of room.spectators.entries()) {
+      if (sws !== skipWs) send(sws, msg);
+    }
+  }
 }
 
 function leaveRoomOrQueue(ws) {
@@ -455,26 +474,33 @@ function leaveRoomOrQueue(ws) {
   if (!meta || !meta.room) return;
   const room = rooms.get(meta.room);
   if (room) {
-    room.players.delete(meta.peerId);
-    if (room.players.size === 0 || room.hostWs === ws) {
-      for (const [, pws] of room.players.entries()) {
-        const pm = clients.get(pws);
-        if (pm) {
-          pm.room = null;
-          pm.peerId = 0;
-        }
-        send(pws, { t: "room_closed", reason: "Opponent disconnected." });
-      }
-      rooms.delete(room.code);
+    if (meta.role === "spectator") {
+      if (room.spectators) room.spectators.delete(meta.peerId);
+      broadcastRoomSync(room);
     } else {
-      const peers = getRoomPeersPayload(room);
-      for (const [, pws] of room.players.entries()) {
-        send(pws, { t: "room_sync", code: room.code, map: room.map, peers });
+      room.players.delete(meta.peerId);
+      if (room.players.size === 0 || room.hostWs === ws) {
+        for (const [, pws] of room.players.entries()) {
+          const pm = clients.get(pws);
+          if (pm) { pm.room = null; pm.peerId = 0; pm.role = "player"; }
+          send(pws, { t: "room_closed", reason: "Opponent disconnected." });
+        }
+        if (room.spectators) {
+          for (const [, sws] of room.spectators.entries()) {
+            const sm = clients.get(sws);
+            if (sm) { sm.room = null; sm.peerId = 0; sm.role = "player"; }
+            send(sws, { t: "room_closed", reason: "Host closed the 1v1 room." });
+          }
+        }
+        rooms.delete(room.code);
+      } else {
+        broadcastRoomSync(room);
       }
     }
   }
   meta.room = null;
   meta.peerId = 0;
+  meta.role = "player";
 }
 
 function tryMatchQueue() {
@@ -499,7 +525,7 @@ function tryMatchQueue() {
 }
 
 wss.on("connection", (ws) => {
-  clients.set(ws, { id: nextClientId++, room: null, peerId: 0, info: { name: "OPERATOR", primary: 0, skin: 0, camo: 0, melee: 2, kills: 0 } });
+  clients.set(ws, { id: nextClientId++, room: null, peerId: 0, role: "player", info: { name: "OPERATOR", primary: 0, skin: 0, camo: 0, melee: 2, kills: 0 } });
   broadcastCount();
 
   ws.on("message", async (raw) => {
@@ -546,11 +572,13 @@ wss.on("connection", (ws) => {
         if (msg.info) meta.info = msg.info;
         const code = genCode();
         const mapId = Number(msg.map) || 0;
-        const room = { code, map: mapId, hostWs: ws, players: new Map([[1, ws]]) };
+        const allowSpec = msg.allow_spectator !== undefined ? !!msg.allow_spectator : true;
+        const room = { code, map: mapId, hostWs: ws, allowSpectator: allowSpec, started: false, matchCfg: null, players: new Map([[1, ws]]), spectators: new Map() };
         rooms.set(code, room);
         meta.room = code;
         meta.peerId = 1;
-        send(ws, { t: "room_created", code, map: mapId, peer_id: 1, peers: getRoomPeersPayload(room) });
+        meta.role = "player";
+        send(ws, { t: "room_created", code, map: mapId, peer_id: 1, role: "player", allow_spectator: allowSpec, peers: getRoomPeersPayload(room) });
         break;
       }
 
@@ -563,17 +591,47 @@ wss.on("connection", (ws) => {
           send(ws, { t: "err", msg: `Room ${code} not found.` });
           return;
         }
-        if (room.players.size >= 2) {
-          send(ws, { t: "err", msg: `Room ${code} is full.` });
+        const asSpec = !!msg.as_spectator;
+        if (asSpec) {
+          if (!room.allowSpectator) {
+            send(ws, { t: "err", msg: `Room ${code} has Spectator slot disabled.` });
+            return;
+          }
+          if (!room.spectators) room.spectators = new Map();
+          if (room.spectators.size >= 1) {
+            send(ws, { t: "err", msg: `Room ${code} spectator slot is full (1/1).` });
+            return;
+          }
+          const pid = 3;
+          room.spectators.set(pid, ws);
+          meta.room = code;
+          meta.peerId = pid;
+          meta.role = "spectator";
+          const peers = getRoomPeersPayload(room);
+          send(ws, { t: "room_joined", code, map: room.map, peer_id: pid, role: "spectator", allow_spectator: !!room.allowSpectator, peers });
+          broadcastRoomSync(room, ws);
+          if (room.started && room.matchCfg) {
+            send(ws, room.matchCfg);
+          }
+          break;
+        }
+        if (room.started) {
+          send(ws, { t: "err", msg: `Match already in progress.${room.allowSpectator ? " Join as Spectator!" : ""}` });
           return;
         }
-        const pid = 2;
+        if (room.players.size >= 2) {
+          const hint = room.allowSpectator && (!room.spectators || room.spectators.size < 1) ? " Try Join as Spectator!" : "";
+          send(ws, { t: "err", msg: `Room ${code} fighters full (2/2).${hint}` });
+          return;
+        }
+        const pid = room.players.has(1) ? 2 : 1;
         room.players.set(pid, ws);
         meta.room = code;
         meta.peerId = pid;
+        meta.role = "player";
         const peers = getRoomPeersPayload(room);
-        send(ws, { t: "room_joined", code, map: room.map, peer_id: pid, peers });
-        send(room.hostWs, { t: "room_sync", code, map: room.map, peers });
+        send(ws, { t: "room_joined", code, map: room.map, peer_id: pid, role: "player", allow_spectator: !!room.allowSpectator, peers });
+        broadcastRoomSync(room, ws);
         break;
       }
 
@@ -582,7 +640,12 @@ wss.on("connection", (ws) => {
         const room = rooms.get(meta.room);
         if (!room || room.hostWs !== ws) return;
         const payload = { t: "start_match", map: room.map, kills: Number(msg.kills) || 20, time: Number(msg.time) || 300 };
+        room.started = true;
+        room.matchCfg = payload;
         for (const [, pws] of room.players.entries()) send(pws, payload);
+        if (room.spectators) {
+          for (const [, sws] of room.spectators.entries()) send(sws, payload);
+        }
         break;
       }
 
@@ -590,13 +653,20 @@ wss.on("connection", (ws) => {
         if (!meta.room) return;
         const room = rooms.get(meta.room);
         if (!room) return;
+        if (meta.role === "spectator" && msg.k !== "ping" && msg.k !== "pong") return;
         const out = { ...msg, sid: meta.peerId };
         if (msg.to !== undefined && msg.to !== null) {
-          const target = room.players.get(Number(msg.to));
+          const tid = Number(msg.to);
+          const target = room.players.get(tid) || (room.spectators ? room.spectators.get(tid) : null);
           if (target) send(target, out);
         } else {
           for (const [pid, pws] of room.players.entries()) {
             if (pid !== meta.peerId) send(pws, out);
+          }
+          if (room.spectators) {
+            for (const [pid, sws] of room.spectators.entries()) {
+              if (pid !== meta.peerId) send(sws, out);
+            }
           }
         }
         break;
