@@ -315,28 +315,43 @@ const server = http.createServer((req, res) => {
       if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
+      const hwid = String(b.hwid || "").trim().slice(0, 64);
       if (user.length < 3 || pw.length < 4) return jsonRes(res, 400, { ok: false, msg: "Invalid username or password" });
       const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
       const data = b.data || {};
       const now = Date.now();
       if (USE_SUPABASE) {
         try {
+          if (hwid) {
+            const devRows = await sbFetch(`players?hwid=eq.${encodeURIComponent(hwid)}&select=username`);
+            if (devRows && devRows.length > 0) {
+              return jsonRes(res, 409, { ok: false, msg: `This device already has an account (${devRows[0].username}). Only 1 account per device is allowed — please log in instead.` });
+            }
+          }
           const existing = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username`);
           if (existing && existing.length > 0) return jsonRes(res, 409, { ok: false, msg: "Username already exists" });
-          await sbFetch("players", "POST", {
+          const rowPayload = {
             username: user, pw_hash: pwHash, data,
             rank_xp: Number(data.rank_xp || 0),
             kills: Number((data.stats && data.stats.kills) || 0),
             wins: Number((data.stats && data.stats.wins) || 0),
             updated_at: now,
-          }, { Prefer: "return=minimal" });
+          };
+          if (hwid) rowPayload.hwid = hwid;
+          await sbFetch("players", "POST", rowPayload, { Prefer: "return=minimal" });
           return jsonRes(res, 200, { ok: true, user });
         } catch (e) {
           return jsonRes(res, 500, { ok: false, msg: e.message });
         }
       }
+      if (hwid) {
+        const devAcct = Object.values(accountsDb).find((a) => a && a.hwid && a.hwid === hwid);
+        if (devAcct) {
+          return jsonRes(res, 409, { ok: false, msg: `This device already has an account (${devAcct.user}). Only 1 account per device is allowed — please log in instead.` });
+        }
+      }
       if (accountsDb[user]) return jsonRes(res, 409, { ok: false, msg: "Username already exists" });
-      accountsDb[user] = { user, pw_hash: pwHash, updated_at: now, data };
+      accountsDb[user] = { user, pw_hash: pwHash, hwid, updated_at: now, data };
       saveDb();
       return jsonRes(res, 200, { ok: true, user });
     });
@@ -351,9 +366,13 @@ const server = http.createServer((req, res) => {
       const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
       if (USE_SUPABASE) {
         try {
-          const rows = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username,pw_hash,data,updated_at`);
+          const rows = await sbFetch(`players?username=eq.${encodeURIComponent(user)}&select=username,pw_hash,hwid,data,updated_at`);
           if (!rows || rows.length === 0) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
           if (pwHash !== rows[0].pw_hash) return jsonRes(res, 403, { ok: false, msg: "Incorrect password" });
+          const hwid = String(b.hwid || "").trim().slice(0, 64);
+          if (hwid && !rows[0].hwid) {
+            sbFetch(`players?username=eq.${encodeURIComponent(user)}`, "PATCH", { hwid }, { Prefer: "return=minimal" }).catch(() => {});
+          }
           return jsonRes(res, 200, { ok: true, user, data: rows[0].data || {}, updated_at: rows[0].updated_at || 0 });
         } catch (e) {
           return jsonRes(res, 500, { ok: false, msg: e.message });
@@ -362,6 +381,11 @@ const server = http.createServer((req, res) => {
       const rec = accountsDb[user];
       if (!rec) return jsonRes(res, 404, { ok: false, msg: "Account not found" });
       if (pwHash !== rec.pw_hash) return jsonRes(res, 403, { ok: false, msg: "Incorrect password" });
+      const hwid = String(b.hwid || "").trim().slice(0, 64);
+      if (hwid && !rec.hwid) {
+        rec.hwid = hwid;
+        saveDb();
+      }
       return jsonRes(res, 200, { ok: true, user, data: rec.data || {}, updated_at: rec.updated_at });
     });
   }
