@@ -90,29 +90,6 @@ function verifyDevToken(tok, requiredRole = "") {
   return sig === expected;
 }
 
-async function checkBetaAccess(rawKey, rawHwid) {
-  const key = String(rawKey || "").trim().toUpperCase().slice(0, 40);
-  const hwid = String(rawHwid || "").trim().slice(0, 64);
-  if (!key || !hwid) return { ok: false, msg: "Beta key required." };
-  if (USE_SUPABASE) {
-    try {
-      const rows = await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}&select=key_code,hwid,active`);
-      if (!rows || rows.length === 0) return { ok: false, msg: "Invalid beta key." };
-      const row = rows[0];
-      if (!row.active) return { ok: false, msg: "Beta key revoked." };
-      const curHwid = String(row.hwid || "").trim();
-      if (!curHwid || curHwid !== hwid) return { ok: false, msg: "Beta key not locked to this device." };
-      return { ok: true };
-    } catch (e) {
-      return { ok: false, msg: "Beta verification failed." };
-    }
-  }
-  const row = (accountsDb._beta_keys || {})[key];
-  if (!row || !row.active || !row.hwid || row.hwid !== hwid) {
-    return { ok: false, msg: "Invalid or device-mismatched beta key." };
-  }
-  return { ok: true };
-}
 
 const PORT = process.env.PORT || 8080;
 
@@ -138,120 +115,6 @@ const server = http.createServer((req, res) => {
       updated_at: a.updated_at || 0,
     })).sort((a, b) => b.rank_xp - a.rank_xp).slice(0, 100);
     return jsonRes(res, 200, { ok: true, rows: list });
-  }
-  if (req.url === "/api/beta/verify" && req.method === "POST") {
-    return readJsonBody(req, async (err, b) => {
-      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      const key = String(b.key || "").trim().toUpperCase().slice(0, 40);
-      const hwid = String(b.hwid || "").trim().slice(0, 64);
-      const ign = String(b.ign || "").trim().toUpperCase().slice(0, 32);
-      if (!key) return jsonRes(res, 400, { ok: false, msg: "Enter a beta key." });
-      if (!hwid) return jsonRes(res, 400, { ok: false, msg: "Missing device ID." });
-      const now = Date.now();
-      if (USE_SUPABASE) {
-        try {
-          const rows = await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}&select=key_code,hwid,ign,active,note,activated_at`);
-          if (!rows || rows.length === 0) return jsonRes(res, 403, { ok: false, msg: "Invalid beta key." });
-          const row = rows[0];
-          if (!row.active) return jsonRes(res, 403, { ok: false, msg: "This beta key has been revoked." });
-          const curHwid = String(row.hwid || "").trim();
-          if (curHwid && curHwid !== hwid) {
-            return jsonRes(res, 403, { ok: false, msg: "This beta key is already locked to another device." });
-          }
-          const patch = {
-            hwid,
-            ign: ign || row.ign || "",
-            last_seen_at: now,
-            activated_at: row.activated_at || now,
-          };
-          await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}`, "PATCH", patch, { Prefer: "return=minimal" });
-          return jsonRes(res, 200, { ok: true, msg: curHwid ? "Beta access verified." : "Beta key activated & locked to this device!" });
-        } catch (e) {
-          return jsonRes(res, 500, { ok: false, msg: e.message });
-        }
-      }
-      accountsDb._beta_keys = accountsDb._beta_keys || {};
-      const row = accountsDb._beta_keys[key];
-      if (!row) return jsonRes(res, 403, { ok: false, msg: "Invalid beta key." });
-      if (!row.active) return jsonRes(res, 403, { ok: false, msg: "This beta key has been revoked." });
-      if (row.hwid && row.hwid !== hwid) {
-        return jsonRes(res, 403, { ok: false, msg: "This beta key is already locked to another device." });
-      }
-      const wasOpen = !row.hwid;
-      row.hwid = hwid;
-      row.ign = ign || row.ign || "";
-      row.last_seen_at = now;
-      if (!row.activated_at) row.activated_at = now;
-      saveDb();
-      return jsonRes(res, 200, { ok: true, msg: wasOpen ? "Beta key activated & locked to this device!" : "Beta access verified." });
-    });
-  }
-  if (req.url === "/api/beta/create" && req.method === "POST") {
-    return readJsonBody(req, async (err, b) => {
-      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      if (!verifyDevToken(b.dev_token, "dev")) return jsonRes(res, 403, { ok: false, msg: "Owner [DEV] access required." });
-      const count = Math.max(1, Math.min(20, Number(b.count || 1)));
-      const note = String(b.note || "").trim().slice(0, 48);
-      const now = Date.now();
-      const created = [];
-      for (let i = 0; i < count; i++) {
-        const r = crypto.randomBytes(4).toString("hex").toUpperCase();
-        const code = `COF-BETA-${r.slice(0, 4)}-${r.slice(4, 8)}`;
-        created.push({ key_code: code, hwid: "", ign: "", active: true, note, created_at: now, activated_at: 0, last_seen_at: 0 });
-      }
-      if (USE_SUPABASE) {
-        try {
-          await sbFetch("beta_keys", "POST", created, { Prefer: "return=minimal" });
-          return jsonRes(res, 200, { ok: true, keys: created.map((k) => k.key_code) });
-        } catch (e) {
-          return jsonRes(res, 500, { ok: false, msg: e.message });
-        }
-      }
-      accountsDb._beta_keys = accountsDb._beta_keys || {};
-      for (const rec of created) accountsDb._beta_keys[rec.key_code] = rec;
-      saveDb();
-      return jsonRes(res, 200, { ok: true, keys: created.map((k) => k.key_code) });
-    });
-  }
-  if (req.url === "/api/beta/list" && req.method === "POST") {
-    return readJsonBody(req, async (err, b) => {
-      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      if (!verifyDevToken(b.dev_token, "dev")) return jsonRes(res, 403, { ok: false, msg: "Owner [DEV] access required." });
-      if (USE_SUPABASE) {
-        try {
-          const rows = await sbFetch("beta_keys?select=key_code,hwid,ign,active,note,created_at,activated_at,last_seen_at&order=created_at.desc&limit=100");
-          return jsonRes(res, 200, { ok: true, rows: rows || [] });
-        } catch (e) {
-          return jsonRes(res, 500, { ok: false, msg: e.message });
-        }
-      }
-      const rows = Object.values(accountsDb._beta_keys || {}).sort((a, b2) => (b2.created_at || 0) - (a.created_at || 0));
-      return jsonRes(res, 200, { ok: true, rows });
-    });
-  }
-  if (req.url === "/api/beta/action" && req.method === "POST") {
-    return readJsonBody(req, async (err, b) => {
-      if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      if (!verifyDevToken(b.dev_token, "dev")) return jsonRes(res, 403, { ok: false, msg: "Owner [DEV] access required." });
-      const key = String(b.key || "").trim().toUpperCase();
-      const action = String(b.action || "");
-      if (!key) return jsonRes(res, 400, { ok: false, msg: "Missing key" });
-      const patch = action === "revoke" ? { active: false } : (action === "enable" ? { active: true } : (action === "unbind" ? { hwid: "", ign: "", activated_at: 0 } : null));
-      if (!patch) return jsonRes(res, 400, { ok: false, msg: "Invalid action" });
-      if (USE_SUPABASE) {
-        try {
-          await sbFetch(`beta_keys?key_code=eq.${encodeURIComponent(key)}`, "PATCH", patch, { Prefer: "return=minimal" });
-          return jsonRes(res, 200, { ok: true });
-        } catch (e) {
-          return jsonRes(res, 500, { ok: false, msg: e.message });
-        }
-      }
-      if (accountsDb._beta_keys && accountsDb._beta_keys[key]) {
-        Object.assign(accountsDb._beta_keys[key], patch);
-        saveDb();
-      }
-      return jsonRes(res, 200, { ok: true });
-    });
   }
   if (req.url === "/api/dev-auth" && req.method === "POST") {
     return readJsonBody(req, (err, b) => {
@@ -311,8 +174,6 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/register" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      const bk = await checkBetaAccess(b.beta_key, b.hwid);
-      if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
       const hwid = String(b.hwid || "").trim().slice(0, 64);
@@ -359,8 +220,6 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/login" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      const bk = await checkBetaAccess(b.beta_key, b.hwid);
-      if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
       const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
@@ -392,8 +251,6 @@ const server = http.createServer((req, res) => {
   if (req.url === "/api/save" && req.method === "POST") {
     return readJsonBody(req, async (err, b) => {
       if (err) return jsonRes(res, 400, { ok: false, msg: "Invalid JSON" });
-      const bk = await checkBetaAccess(b.beta_key, b.hwid);
-      if (!bk.ok) return jsonRes(res, 403, { ok: false, msg: bk.msg });
       const user = String(b.user || "").trim().toUpperCase().replace(/[^A-Z0-9_]/g, "").slice(0, 18);
       const pw = String(b.password || "");
       const pwHash = crypto.createHash("sha256").update(`${user}|${pw}|CoF_Srv_2026`).digest("hex");
@@ -561,17 +418,6 @@ wss.on("connection", (ws) => {
     }
     const meta = clients.get(ws);
     if (!meta) return;
-    if (msg.t === "quick_match" || msg.t === "create_room" || msg.t === "join_room") {
-      if (!meta.betaOk) {
-        const bk = await checkBetaAccess(msg.beta_key, msg.hwid);
-        if (!bk.ok) {
-          send(ws, { t: "err", msg: bk.msg });
-          return;
-        }
-        meta.betaOk = true;
-      }
-    }
-
     switch (msg.t) {
       case "ping":
         send(ws, { t: "pong", n: wss.clients.size, ts: msg.ts || 0 });
